@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Telegram Creem Checkout Assistant — US-Only Auto Fill + Card
 Single file. Isolated sessions. Card wiped after use.
@@ -40,6 +40,7 @@ except ImportError:
 try:
     from playwright.async_api import async_playwright, Browser, BrowserContext, Page, ElementHandle
     from playwright.async_api import TimeoutError as PlaywrightTimeout
+    from playwright.async_api import Error as PlaywrightError
 except ImportError:
     print("ERROR: pip install playwright==1.48.0 && playwright install chromium")
     sys.exit(1)
@@ -344,6 +345,16 @@ class ProxyPool:
         if self._current is p and not p.ok:
             self._current = None
         p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
+        self.save()
+
+    def mark_dead(self, p: Proxy):
+        """Immediate hard fail for tunnel/auth errors — never reuse this proxy."""
+        p.fails = max(p.fails + 1, 3)
+        p.ok = False
+        if self._current is p:
+            self._current = None
+        p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
+        logger.warning("proxy marked dead: %s", p.display())
         self.save()
 
     async def acquire(self) -> Optional[Proxy]:
@@ -1354,6 +1365,18 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
             p.city = info.get("city") or p.city
             p.timezone = info.get("timezone") or p.timezone
 
+        # A proxy that cannot even complete a geo request is broken (tunnel/auth
+        # failure). Never hand it to the checkout page — rotate instead.
+        if p is not None and not info:
+            try:
+                await context.close()
+            except Exception:
+                pass
+            proxy_pool.mark_dead(p)
+            last_err = RuntimeError(f"proxy unverified / tunnel failed: {p.display()}")
+            logger.warning("rejecting unverified proxy %s", p.display())
+            continue
+
         if strict:
             if not country or country.upper() != prefer:
                 try:
@@ -2350,9 +2373,33 @@ async def fill_card_and_pay(page: Page, number: str, exp: str, cvv: str, holder:
 # Checkout orchestration
 # ---------------------------------------------------------------------------
 
-async def run_us_checkout(sess: UserSession, url: str, status_cb) -> str:
-    sess.stage = Stage.OPENING
-    try:
+TUNNEL_MARKERS = (
+    "ERR_TUNNEL", "ERR_PROXY", "ERR_SOCKS", "ERR_CONNECTION",
+    "ERR_TIMED_OUT", "ERR_EMPTY_RESPONSE", "ERR_NAME_NOT_RESOLVED",
+    "ERR_HTTP2", "ERR_NETWORK", "ERR_CERT",
+)
+
+
+async def close_sess_context(sess: UserSession):
+    ctx = sess.context
+    sess.context = None
+    sess.page = None
+    if ctx is not None:
+        try:
+            await ctx.close()
+        except Exception:
+            pass
+
+
+async def open_page_with_retry(sess: UserSession, url: str, status_cb, attempts: int = 4) -> Page:
+    """Open a page, rotating proxies when the tunnel/connection fails.
+
+    ERR_TUNNEL_CONNECTION_FAILED means the proxy refused/could not open the
+    tunnel (bad auth, dead port, blocked domain). We kill that proxy and try
+    the next one instead of aborting the whole checkout.
+    """
+    last_err: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
         context = await create_isolated_context(sess)
         page = await context.new_page()
         sess.page = page
@@ -2365,8 +2412,42 @@ async def run_us_checkout(sess: UserSession, url: str, status_cb) -> str:
             await status_cb("Network: direct (no proxy)")
         if CONFIG.get("force_us_region"):
             await status_cb("Region spoof: US (timezone/locale/geolocation)")
-        await status_cb("Opening checkout page…")
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        await status_cb(f"Opening checkout page… (attempt {attempt}/{attempts})")
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            return page
+        except PlaywrightError as e:
+            last_err = e
+            msg = str(e)
+            fatal = any(k in msg for k in TUNNEL_MARKERS)
+            logger.warning("goto failed (attempt %d): %s", attempt, msg.splitlines()[0])
+            if fatal and attempt < attempts:
+                if sess.proxy is not None:
+                    await status_cb(
+                        f"Proxy failed ({sess.proxy.display()}) — rotating to next…"
+                    )
+                    proxy_pool.mark_dead(sess.proxy)
+                else:
+                    await status_cb("Connection failed — retrying…")
+                await close_sess_context(sess)
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt < attempts:
+                await status_cb(f"Open failed ({type(e).__name__}) — retrying…")
+                await close_sess_context(sess)
+                await asyncio.sleep(1.0)
+                continue
+            raise
+    raise last_err or RuntimeError("could not open checkout page")
+
+
+async def run_us_checkout(sess: UserSession, url: str, status_cb) -> str:
+    sess.stage = Stage.OPENING
+    try:
+        page = await open_page_with_retry(sess, url, status_cb)
         try:
             await page.wait_for_load_state("networkidle", timeout=20000)
         except Exception:
@@ -2910,10 +2991,10 @@ async def receive_bulk_proxies(update: Update, context: ContextTypes.DEFAULT_TYP
     added, skipped = proxy_pool.add_text(update.message.text or "")
     if added and CONFIG["autotest"]:
         await update.message.reply_text(
-            f"📥 Added <b>{added}</b>, skipped <b>{skipped}</b>. Testing…",
+            f"📥 Added <b>{added}</b>, skipped <b>{skipped}</b>. Testing exit geo…",
             reply_markup=kb_proxy(), parse_mode="HTML",
         )
-        await proxy_pool.test_all()
+        await proxy_pool.test_geo()
     await update.message.reply_text(
         f"📥 Added <b>{added}</b>, skipped <b>{skipped}</b>. "
         f"Total <b>{len(proxy_pool.proxies)}</b>.",
@@ -2944,7 +3025,7 @@ async def receive_webshare_key(update: Update, context: ContextTypes.DEFAULT_TYP
             reply_markup=kb_proxy(), parse_mode="HTML",
         )
         if added and CONFIG["autotest"]:
-            await proxy_pool.test_all()
+            await proxy_pool.test_geo()
     except Exception as e:
         await msg.edit_text(
             f"❌ Webshare fetch failed: <code>{esc(e)}</code>",
@@ -3105,7 +3186,7 @@ async def post_init(application: Application):
     except Exception as e:
         logger.error("Browser failed: %s — run: playwright install chromium", e)
     if CONFIG["autotest"] and proxy_pool.proxies:
-        asyncio.create_task(proxy_pool.test_all())
+        asyncio.create_task(proxy_pool.test_geo())
     try:
         if application.job_queue:
             application.job_queue.run_repeating(cleanup_job, interval=120, first=60)
