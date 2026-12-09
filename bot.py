@@ -117,6 +117,8 @@ CONFIG = {
     # Proxy rotation: off | session | on_fail | every_n
     "rotation": (os.environ.get("PROXY_ROTATION", "session") or "").strip().lower(),
     "rotate_every": max(1, _env_int("PROXY_ROTATE_EVERY", 1)),
+    # When proxies are configured, never silently fall back to a direct IP.
+    "require_proxy": _env_bool("REQUIRE_PROXY", True),
 }
 
 PROXY_SCHEMES = ("http", "https", "socks4", "socks5")
@@ -139,6 +141,7 @@ class Proxy:
     city: Optional[str] = None
     timezone: Optional[str] = None
     uses: int = 0
+    error: Optional[str] = None
 
     @property
     def server(self) -> str:
@@ -177,7 +180,7 @@ class Proxy:
             "source": self.source,
             "ip": self.ip, "country": self.country,
             "city": self.city, "timezone": self.timezone,
-            "uses": self.uses,
+            "uses": self.uses, "error": self.error,
         }
 
     @staticmethod
@@ -190,7 +193,7 @@ class Proxy:
             source=d.get("source", "saved"),
             ip=d.get("ip"), country=d.get("country"),
             city=d.get("city"), timezone=d.get("timezone"),
-            uses=int(d.get("uses", 0) or 0),
+            uses=int(d.get("uses", 0) or 0), error=d.get("error"),
         )
 
 
@@ -269,6 +272,7 @@ class ProxyPool:
         self._rr = 0
         self._current: Optional[Proxy] = None
         self._lock = asyncio.Lock()
+        self.last_error: Optional[str] = None
         self.path = os.path.join(DATA_DIR, "proxies.json")
 
     def load(self):
@@ -279,11 +283,21 @@ class ProxyPool:
                 p = Proxy.from_dict(d)
                 if p.host and p.port:
                     self.proxies.append(p)
-            logger.info("Loaded %d proxies", len(self.proxies))
+            logger.info("Loaded %d proxies from %s", len(self.proxies), self.path)
         except FileNotFoundError:
             pass
         except Exception as e:
             logger.warning("proxy load failed: %s", e)
+        # Optional: supply proxies via env (handy on Railway without a volume).
+        raw_env = os.environ.get("PROXIES") or ""
+        if raw_env.strip():
+            added = 0
+            for line in re.split(r"[\r\n,;]+", raw_env):
+                if line.strip() and self.add_line(line.strip()):
+                    added += 1
+            if added:
+                logger.info("Imported %d proxies from PROXIES env", added)
+                self.save()
 
     def save(self):
         try:
@@ -334,12 +348,17 @@ class ProxyPool:
     def mark_ok(self, p: Proxy, ms: Optional[int] = None):
         p.ok = True
         p.fails = 0
+        p.error = None
         if ms is not None:
             p.latency_ms = ms
+        self.last_error = None
         p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
 
-    def mark_fail(self, p: Proxy):
+    def mark_fail(self, p: Proxy, error: Optional[str] = None):
         p.fails += 1
+        if error:
+            p.error = error[:200]
+            self.last_error = f"{p.display()}: {p.error}"
         if p.fails >= 3:
             p.ok = False
         if self._current is p and not p.ok:
@@ -347,14 +366,17 @@ class ProxyPool:
         p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
         self.save()
 
-    def mark_dead(self, p: Proxy):
+    def mark_dead(self, p: Proxy, error: Optional[str] = None):
         """Immediate hard fail for tunnel/auth errors — never reuse this proxy."""
         p.fails = max(p.fails + 1, 3)
         p.ok = False
+        if error:
+            p.error = error[:200]
+        self.last_error = f"{p.display()}: {p.error or 'unreachable'}"
         if self._current is p:
             self._current = None
         p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
-        logger.warning("proxy marked dead: %s", p.display())
+        logger.warning("proxy marked dead: %s (%s)", p.display(), p.error or "")
         self.save()
 
     async def acquire(self) -> Optional[Proxy]:
@@ -478,11 +500,16 @@ def _webshare_sync(api_key: str, page_size: int = 100) -> List[Proxy]:
         port = it.get("port")
         if not host or not port:
             continue
+        valid = it.get("valid")
         out.append(Proxy(
             host=host, port=int(port), scheme="http",
             username=it.get("username") or None,
             password=it.get("password") or None,
             source="webshare",
+            ok=True if valid is None else bool(valid),
+            country=(it.get("country_code") or it.get("country") or None),
+            city=it.get("city_name") or it.get("city") or None,
+            error=None if (valid is None or valid) else "webshare marked invalid",
         ))
     return out
 
@@ -1202,12 +1229,88 @@ async def ensure_browser() -> Browser:
     return main_browser
 
 
+GEO_PAGE_ENDPOINTS = (
+    "https://api.country.is/",
+    "https://ipinfo.io/json",
+    "https://ipapi.co/json/",
+    "https://api.myip.com",
+    "https://ipwho.is/",
+)
+
+
+def _country_for_ip_sync(ip: str) -> Optional[dict]:
+    """Resolve an IP to country using services that don't need the proxy."""
+    for url, code_key in (
+        (f"http://ip-api.com/json/{ip}?fields=status,countryCode,city,timezone", "countryCode"),
+        (f"https://ipwho.is/{ip}", "country_code"),
+    ):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                d = json.loads(r.read().decode("utf-8", "ignore"))
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("status") not in (None, "success") or d.get("success") is False:
+            continue
+        country = d.get(code_key) or d.get("country")
+        if country:
+            return {
+                "country": str(country)[:2].upper(),
+                "ip": ip,
+                "city": d.get("city"),
+                "timezone": d.get("timezone"),
+            }
+    return None
+
+
+async def _request_geo(context: BrowserContext, timeout: int = 15000) -> Optional[dict]:
+    """Fallback geo check via the context's APIRequestContext (also proxied)."""
+    for url in (
+        "https://api.ipify.org?format=json",
+        "https://ipinfo.io/json",
+        "https://api.myip.com",
+    ):
+        try:
+            resp = await context.request.get(url, timeout=timeout)
+            if not resp.ok:
+                continue
+            data = json.loads(await resp.text())
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ip = data.get("ip") or data.get("ip_addr")
+        country = data.get("country")
+        if country:
+            return {
+                "country": str(country)[:2].upper(),
+                "ip": ip,
+                "city": data.get("city"),
+                "timezone": data.get("timezone"),
+            }
+        if ip:
+            resolved = await asyncio.to_thread(_country_for_ip_sync, ip)
+            if resolved:
+                return resolved
+    # Last resort: prove the tunnel works for the actual target even if all geo
+    # services are blocked. Country stays unknown, but the proxy is usable.
+    try:
+        resp = await context.request.get("https://www.creem.io", timeout=timeout)
+        if resp.ok:
+            return {"country": None, "ip": None, "city": None, "timezone": None}
+    except Exception:
+        pass
+    return None
+
+
 async def context_geo(context: BrowserContext, timeout: int = 15000) -> Optional[dict]:
-    """Ask three independent endpoints what IP/country the browser exits from."""
+    """Find the real exit IP/country. Page probes first, then request API."""
     page = None
     try:
         page = await context.new_page()
-        for url in ("https://api.country.is/", "https://ipinfo.io/json", "https://ipapi.co/json/"):
+        for url in GEO_PAGE_ENDPOINTS:
             try:
                 await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
                 raw = (await page.inner_text("body")).strip()
@@ -1233,7 +1336,7 @@ async def context_geo(context: BrowserContext, timeout: int = 15000) -> Optional
                 await page.close()
             except Exception:
                 pass
-    return None
+    return await _request_geo(context, timeout)
 
 
 async def check_proxy_geo(p: Proxy) -> bool:
@@ -1245,19 +1348,16 @@ async def check_proxy_geo(p: Proxy) -> bool:
         info = await context_geo(context)
         p.checked_at = datetime.utcnow().strftime("%H:%M:%S")
         if not info:
-            p.ok = False
-            p.fails = max(p.fails, 3)
+            proxy_pool.mark_dead(p, "geo check: no exit IP (tunnel/auth failure)")
             return False
         p.ip = info.get("ip") or p.ip
         p.country = info.get("country") or p.country
         p.city = info.get("city") or p.city
         p.timezone = info.get("timezone") or p.timezone
-        p.ok = True
-        p.fails = 0
+        proxy_pool.mark_ok(p)
         return True
     except Exception as e:
-        p.ok = False
-        p.fails = max(p.fails, 3)
+        proxy_pool.mark_dead(p, f"geo check: {type(e).__name__}: {e}")
         logger.warning("geo check failed %s: %s", p.display(), e)
         return False
     finally:
@@ -1319,18 +1419,21 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
 
     base = _region_kwargs(force_us)
 
+    has_proxies = bool(proxy_pool.proxies)
+    require_proxy = bool(CONFIG.get("require_proxy") and CONFIG.get("use_proxy") and has_proxies)
+
     candidates: List[Optional[Proxy]] = []
     if CONFIG["use_proxy"]:
         seen = set()
         pool_size = len(proxy_pool.healthy()) or 1
-        rounds = max(2, min(6, pool_size))
+        rounds = max(2, min(8, pool_size))
         for _ in range(rounds):
             p = await proxy_pool.acquire()
             if p and p.key not in seen:
                 seen.add(p.key)
                 candidates.append(p)
-    if not candidates and not (strict and proxy_pool.proxies):
-        # all-country mode: direct is a valid last resort
+    if not candidates and not require_proxy and not (strict and has_proxies):
+        # direct allowed only when no proxies are configured (or require is off)
         candidates.append(None)
 
     last_err: Optional[Exception] = None
@@ -1349,7 +1452,7 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
             last_err = e
             if p is not None:
                 logger.warning("proxy context failed (%s): %s", p.display(), e)
-                proxy_pool.mark_fail(p)
+                proxy_pool.mark_fail(p, f"{type(e).__name__}: {e}")
             continue
 
         try:
@@ -1372,7 +1475,7 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
                 await context.close()
             except Exception:
                 pass
-            proxy_pool.mark_dead(p)
+            proxy_pool.mark_dead(p, "no exit IP (tunnel/auth failure)")
             last_err = RuntimeError(f"proxy unverified / tunnel failed: {p.display()}")
             logger.warning("rejecting unverified proxy %s", p.display())
             continue
@@ -1384,7 +1487,7 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
                 except Exception:
                     pass
                 if p is not None:
-                    proxy_pool.mark_fail(p)
+                    proxy_pool.mark_fail(p, f"exit country {country or 'unverified'}")
                 last_err = RuntimeError(
                     f"exit country {country or 'unverified'} != {prefer}"
                 )
@@ -1404,7 +1507,17 @@ async def create_isolated_context(sess: UserSession) -> BrowserContext:
             f"No proxy exits in {prefer}. Add {prefer} proxies or disable Geo Lock in Settings."
         )
 
-    # Never die because of proxies: final direct fallback (still presents US).
+    if require_proxy:
+        reason = proxy_pool.last_error or (
+            "no healthy proxies (all marked dead)" if has_proxies else "no proxies configured"
+        )
+        raise RuntimeError(
+            "Proxy required but none worked. "
+            f"Reason: {reason}. Add/repair proxies in Proxy Pool, run Geo Check, "
+            "or turn off 'Require Proxy' in Settings."
+        )
+
+    # require_proxy OFF: final direct fallback (still presents US).
     try:
         context = await browser.new_context(**base)
         try:
@@ -2581,6 +2694,9 @@ def kb_settings() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(
             f"Autotest: {'ON' if CONFIG['autotest'] else 'OFF'}", callback_data="cfg:autotest")],
         [InlineKeyboardButton(
+            f"Require Proxy: {'ON' if CONFIG.get('require_proxy') else 'OFF'}",
+            callback_data="cfg:require")],
+        [InlineKeyboardButton(
             f"US Region Spoof: {'ON' if CONFIG.get('force_us_region') else 'OFF'}",
             callback_data="cfg:region")],
         [InlineKeyboardButton(
@@ -2611,6 +2727,7 @@ def main_text() -> str:
         f"Sessions: <b>{len(sessions)}</b>\n"
         f"Proxy pool: <b>{len(proxy_pool.healthy())}/{len(proxy_pool.proxies)}</b>\n"
         f"Network: <b>{esc(mode_text())}</b>\n"
+        f"Pool: <b>{esc(proxy_diag())}</b>\n"
         f"Browser: <b>{'headless' if CONFIG['headless'] else 'visible'}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Send a Creem checkout URL, or tap a button."
@@ -2643,10 +2760,16 @@ def proxy_text() -> str:
         ms = f" {p.latency_ms}ms" if p.latency_ms is not None else ""
         geo = f" [{esc(p.country)}]" if p.country else ""
         lines.append(f"{i}. <code>{esc(p.display())}</code> ✓{geo}{ms} · used {p.uses}")
-    dead = [p for p in ps if not p.ok][:4]
+    dead = [p for p in ps if not p.ok][:5]
     if dead:
         lines.append("")
-        lines.append("dead: " + ", ".join(esc(p.display()) for p in dead))
+        lines.append("<b>dead:</b>")
+        for p in dead:
+            why = f" — {esc(p.error)}" if p.error else ""
+            lines.append(f"• <code>{esc(p.display())}</code>{why}")
+    if proxy_pool.last_error and not healthy:
+        lines.append("")
+        lines.append(f"last error: <code>{esc(proxy_pool.last_error)}</code>")
     if not ps:
         lines.append("No proxies yet. Add lines or fetch Webshare.")
     return "\n".join(lines)
@@ -2662,6 +2785,7 @@ def settings_text() -> str:
         f"Browser mode: <b>{'headless' if CONFIG['headless'] else 'visible'}</b>\n"
         f"Startup autotest: <b>{'ON' if CONFIG['autotest'] else 'OFF'}</b>\n"
         f"Rotation: <b>{esc(rot_line)}</b>\n"
+        f"Require proxy: <b>{'ON' if CONFIG.get('require_proxy') else 'OFF'}</b>\n"
         f"US region spoof: <b>{'ON' if CONFIG.get('force_us_region') else 'OFF'}</b>\n"
         f"Strict geo ({CONFIG.get('prefer_country') or '—'} only): "
         f"<b>{'ON' if CONFIG['strict_geo'] else 'OFF'}</b>\n"
@@ -2671,6 +2795,8 @@ def settings_text() -> str:
         "others still work.\n"
         "US region spoof forces US timezone/locale/geolocation so the checkout "
         "shows United States even on a non-US proxy.\n"
+        "Require proxy ON = if proxies are configured, checkout never falls back "
+        "to a direct IP. It fails with the proxy error instead.\n"
         "Strict geo ON rejects any non-matching exit (old behaviour)."
     )
 
@@ -2705,6 +2831,20 @@ def help_text() -> str:
     )
 
 
+def proxy_diag() -> str:
+    """Human-readable reason why a checkout would use direct or a proxy."""
+    if not CONFIG.get("use_proxy"):
+        return "proxy disabled in Settings"
+    ps = proxy_pool.proxies
+    if not ps:
+        return "no proxies configured — add via Proxy Pool / Webshare"
+    healthy = proxy_pool.healthy()
+    if not healthy:
+        detail = proxy_pool.last_error or "run Geo Check to retest"
+        return f"all {len(ps)} proxies dead — {detail}"
+    return f"{len(healthy)}/{len(ps)} healthy"
+
+
 def status_text(uid: int) -> str:
     sess = sessions.get(uid)
     lines = [
@@ -2713,12 +2853,14 @@ def status_text(uid: int) -> str:
         f"Active sessions: <b>{len(sessions)}</b>",
         f"Browser: <b>{'headless' if CONFIG['headless'] else 'visible'}</b>",
         f"Network: <b>{esc(mode_text())}</b>",
+        f"Pool: <b>{esc(proxy_diag())}</b>",
+        f"Require proxy: <b>{'ON' if CONFIG.get('require_proxy') else 'OFF'}</b>",
         f"US region spoof: <b>{'ON' if CONFIG.get('force_us_region') else 'OFF'}</b>",
         f"Rotation: <b>{esc(CONFIG.get('rotation', 'session'))}</b>",
     ]
     if sess:
         ident = sess.identity or {}
-        proxy = sess.proxy.display() if sess.proxy else "direct"
+        proxy = sess.proxy.display() if sess.proxy else "direct (no proxy used)"
         lines += [
             "━━━━━━━━━━━━━━━━━━━━",
             f"Stage: <b>{sess.stage.name}</b>",
@@ -2928,6 +3070,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "cfg:region":
         CONFIG["force_us_region"] = not CONFIG.get("force_us_region", True)
+        await edit_or_send(q, settings_text(), kb_settings())
+        return
+    if data == "cfg:require":
+        CONFIG["require_proxy"] = not CONFIG.get("require_proxy", True)
         await edit_or_send(q, settings_text(), kb_settings())
         return
     if data == "cfg:rotation":
@@ -3180,6 +3326,25 @@ async def cleanup_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(application: Application):
     proxy_pool.load()
+
+    # Hosting-friendly auto import: set WEBSHARE_TOKEN and the bot pulls the
+    # proxy list on every boot (so a restart never comes back as "direct").
+    token = (os.environ.get("WEBSHARE_TOKEN") or "").strip()
+    if token:
+        try:
+            fetched = await webshare_fetch(token)
+            added = 0
+            for p in fetched:
+                if not any(x.key == p.key for x in proxy_pool.proxies):
+                    proxy_pool.proxies.append(p)
+                    added += 1
+            if added:
+                proxy_pool.save()
+                logger.info("Webshare env import: %d new proxies", added)
+        except Exception as e:
+            logger.warning("Webshare env import failed: %s", e)
+
+    logger.info("Proxy pool: %d total, %d healthy", len(proxy_pool.proxies), len(proxy_pool.healthy()))
     try:
         await ensure_browser()
         logger.info("Chromium ready")
